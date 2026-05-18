@@ -90,8 +90,24 @@ def extract_requirements(project_dir):
     # Initialize a uv project in the output directory
     print(f"Setting up uv project with {len(pip_packages)} dependencies: {', '.join(pip_packages)}")
     try:
+        # uv init creates a boilerplate main.py that clobbers extracted files.
+        # Save any real main.py first, then restore it after init.
+        uv_main_path = os.path.join(project_dir, "main.py")
+        saved_main = None
+        if os.path.exists(uv_main_path):
+            with open(uv_main_path, "r", encoding="utf-8") as f:
+                saved_main = f.read()
+
         subprocess.run(["uv", "init", "--no-readme"], cwd=project_dir, check=True,
                         capture_output=True, text=True)
+
+        # Restore the real main.py or delete the boilerplate
+        if saved_main is not None:
+            with open(uv_main_path, "w", encoding="utf-8") as f:
+                f.write(saved_main)
+        elif os.path.exists(uv_main_path):
+            os.remove(uv_main_path)
+
         subprocess.run(["uv", "add"] + pip_packages, cwd=project_dir, check=True,
                         capture_output=True, text=True)
         print(f"uv project ready! Run scripts with: cd {project_dir} && uv run <script.py>")

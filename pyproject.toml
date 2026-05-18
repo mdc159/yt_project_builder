@@ -12,6 +12,4 @@ dependencies = [
 ]
 
 [tool.uv.workspace]
-members = [
-    "output/project_a5aa36c3",
-]
+exclude = ["output/*"]
