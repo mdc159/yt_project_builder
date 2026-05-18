@@ -10,12 +10,15 @@ Built for *technical* content — coding tutorials, electronics walkthroughs, si
 
 ```mermaid
 flowchart TD
-    A[YouTube URL] --> B[yt-dlp download<br/>720p mp4 to temp file]
+    A[YouTube URL] --> B[yt-dlp download<br/>up to MAX_VIDEO_HEIGHT mp4]
+    A --> T[yt-dlp transcript<br/>--write-auto-sub vtt]
+    T --> P[_parse_vtt<br/>strip cues + dedupe]
     B --> C{GCS blob exists?<br/>name = sha256 url 16 chars}
     C -- no --> D[Upload to GCS]
     C -- yes --> E[Reuse existing blob<br/>skip upload]
     D --> F
-    E --> F[Gemini 2.5 Pro<br/>generate_content<br/>response_mime_type=json]
+    E --> F[Gemini 2.5 Pro<br/>video + transcript + prompt<br/>response_mime_type=json]
+    P --> F
     F --> G[Save raw response<br/>_raw_response.json]
     G --> H{Parse JSON}
     H -- fail --> X[Print path<br/>return early]
@@ -29,10 +32,11 @@ flowchart TD
     X --> O
 ```
 
-The two non-obvious properties of this flow:
+The non-obvious properties of this flow:
 
-1. **Idempotent upload.** GCS blobs are named by the SHA-256 of the YouTube URL (not a per-run uuid), and `upload_to_gcs` short-circuits if the blob already exists. Re-running the same URL after a parse failure costs zero in upload.
-2. **Asymmetric cleanup.** On full success the GCS blob is deleted to save storage; on *any* failure the blob is kept so the next attempt can reuse it for free. The decision lives in a `try/finally` keyed on a `succeeded` flag, so even an unhandled exception in the chat loop won't double-bill you.
+1. **Transcript as ground truth.** Gemini does its own audio understanding on the video — it does NOT use YouTube's transcript automatically. We fetch the transcript separately and feed it as an extra text Part with framing that tells the model to treat it as authoritative for spoken identifiers (variable names, function names, library names, file paths). This corroborates the model's frame-OCR, which is sampled at 1 FPS and can miss code that's small, blurry, or briefly visible.
+2. **Idempotent upload.** GCS blobs are named by the SHA-256 of the YouTube URL (not a per-run uuid), and `upload_to_gcs` short-circuits if the blob already exists. Re-running the same URL after a parse failure costs zero in upload.
+3. **Asymmetric cleanup.** On full success the GCS blob is deleted to save storage; on *any* failure the blob is kept so the next attempt can reuse it for free. The decision lives in a `try/finally` keyed on a `succeeded` flag, so even an unhandled exception in the chat loop won't double-bill you.
 
 ## Output
 
@@ -146,14 +150,21 @@ stateDiagram-v2
 
 ### AI-transcribed code WILL have bugs
 
-The model reads code off video frames and transcribes what it sees. Common failure modes you should expect:
+Gemini processes the video file *directly* — its own multimodal pipeline does the audio understanding and frame-OCR. YouTube's transcript is NOT consulted by the model, which is why we fetch it separately and feed it in as an extra Part (see "Transcript as ground truth" above).
 
-- **Undefined names.** A variable mentioned but never defined (e.g. `RECORDS_DIR` was referenced because the on-screen code used it, but the assignment was off-frame).
-- **Truncated strings.** A path ending in literal `....` because the video pixelated or scrolled.
-- **Parameter / body mismatches.** `def f(proto):` becomes `def f(proto_feature_description):` because the OCR merged the parameter name with the next line of code.
-- **Schema type confusion.** A TFRecord schema declared as `tf.int64` when the parser actually calls `tf.io.parse_tensor(..., out_type=tf.float64)` on it — wrong because `parse_tensor` only operates on serialized `tf.string` bytes.
+Even with the transcript backstop, expect screen-OCR errors:
+
+- **Undefined names.** A variable mentioned but never defined (e.g. `RECORDS_DIR` was referenced because the on-screen code used it, but the assignment was off-frame). The transcript helps here only if the speaker said the name out loud.
+- **Truncated strings.** A path ending in literal `....` because the video pixelated, scrolled, or fell between the 1-FPS frame samples.
+- **Parameter / body mismatches.** `def f(proto):` becomes `def f(proto_feature_description):` because the frame-OCR merged the parameter name with the next line of code.
+- **Schema type confusion.** A TFRecord schema declared as `tf.int64` when the parser actually calls `tf.io.parse_tensor(..., out_type=tf.float64)` on it — wrong because `parse_tensor` only operates on serialized `tf.string` bytes. This is a pure visual misread (`string` ↔ `int64` at small font sizes).
 
 The `lint_project` step (`uvx ruff check --select=F`) catches the first three automatically. The fourth requires running the code against real or synthetic data. For data-loading scripts in particular, the pattern in `output/project_a5aa36c3/verify_parser.py` is worth copying — it builds a synthetic record matching the declared schema, runs the parser against it via subprocess, and asserts the resulting shapes/dtypes.
+
+### Tuning knobs for extraction quality
+
+- **`MAX_VIDEO_HEIGHT`** (default 1080): raise to grab original quality for sharper code OCR, lower for cheaper extraction. Set to `None` for whatever yt-dlp considers best. Bigger video = more upload bytes and more video tokens at $1.25/M.
+- **Transcript availability**: not all videos have one. The transcript fetch is best-effort and prints "No transcript available for this video." when missing — the pipeline still runs against just the video. Most YouTube videos with >a few hundred views have auto-generated English captions.
 
 ### GCS blobs accumulate on failed runs
 
