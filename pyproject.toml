@@ -1,0 +1,12 @@
+[project]
+name = "yt-project-builder"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "google-cloud-aiplatform>=1.153.1",
+    "google-cloud-storage>=3.10.1",
+    "google-genai>=2.4.0",
+    "yt-dlp>=2026.3.17",
+]
