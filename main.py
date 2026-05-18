@@ -4,6 +4,7 @@ import uuid
 import subprocess
 import ast
 import sys
+import hashlib
 from google.cloud import storage
 from google import genai
 from google.genai import types
@@ -119,6 +120,31 @@ def extract_requirements(project_dir):
                 f.write(f"{pkg}\n")
         print(f"Generated requirements.txt with {len(pip_packages)} packages.")
 
+def lint_project(project_dir):
+    """Run ruff F-rules against the scaffolded project. Report-only, never fails the build.
+
+    F-rules are pyflakes-equivalent (undefined names, unused imports, etc.) and are
+    exactly the class of bug that AI-transcribed-from-video code most often has.
+    """
+    try:
+        result = subprocess.run(
+            ["uvx", "ruff", "check", "--select=F", "."],
+            cwd=project_dir, capture_output=True, text=True,
+        )
+        if result.returncode == 0 and not result.stdout.strip():
+            print("Lint: no F-rule issues found.")
+            return
+        print("\n--- Lint report (ruff --select=F) ---")
+        if result.stdout.strip():
+            print(result.stdout)
+        if result.stderr.strip():
+            print(result.stderr)
+        print("--- End lint report ---\n")
+    except FileNotFoundError:
+        print("Lint skipped: `uvx` not on PATH.")
+    except Exception as e:
+        print(f"Lint skipped: {e}")
+
 def download_video(youtube_url, output_filename="video.mp4"):
     print(f"Downloading video from {youtube_url}...")
     # Use yt-dlp to download the video, specifying a format that is decent but not huge
@@ -133,12 +159,15 @@ def download_video(youtube_url, output_filename="video.mp4"):
     return output_filename
 
 def upload_to_gcs(local_file_path, destination_blob_name):
-    print(f"Uploading {local_file_path} to GCS bucket {BUCKET_NAME}...")
     storage_client = storage.Client(project=PROJECT_ID)
     bucket = storage_client.bucket(BUCKET_NAME)
     blob = bucket.blob(destination_blob_name)
-    blob.upload_from_filename(local_file_path)
-    print(f"Uploaded to gs://{BUCKET_NAME}/{destination_blob_name}")
+    if blob.exists():
+        print(f"GCS blob already at gs://{BUCKET_NAME}/{destination_blob_name}, skipping upload.")
+    else:
+        print(f"Uploading {local_file_path} to GCS bucket {BUCKET_NAME}...")
+        blob.upload_from_filename(local_file_path)
+        print(f"Uploaded to gs://{BUCKET_NAME}/{destination_blob_name}")
     return f"gs://{BUCKET_NAME}/{destination_blob_name}"
 
 def analyze_video_with_gemini(gcs_uri):
@@ -192,14 +221,19 @@ def analyze_video_with_gemini(gcs_uri):
     """
     
     print("Sending video and prompt to Gemini. This may take a minute or two depending on video length...")
-    chat = client.chats.create(
+
+    # One-shot extraction with response_mime_type forced to application/json so the
+    # model returns clean JSON without markdown fences. Done via generate_content
+    # (not chat) so JSON mode doesn't leak into the free-form follow-up loop below.
+    response = client.models.generate_content(
         model=model_id,
+        contents=[video_part, prompt],
         config={
-            "temperature": 0.2, # Low temperature for factual extraction
-        }
+            "temperature": 0.2,  # Low temperature for factual extraction
+            "response_mime_type": "application/json",
+        },
     )
-    response = chat.send_message([video_part, prompt])
-    
+
     try:
         usage = response.usage_metadata
         if usage:
@@ -215,104 +249,130 @@ def analyze_video_with_gemini(gcs_uri):
             print(f"---------------------\n")
     except Exception as e:
         print(f"Could not calculate cost: {e}")
-        
+
+    # Build a follow-up chat seeded with the extraction turn so the model already
+    # has video context loaded but is no longer constrained to JSON output.
+    chat = client.chats.create(
+        model=model_id,
+        config={"temperature": 0.2},
+        history=[
+            types.Content(role="user", parts=[video_part, types.Part.from_text(text=prompt)]),
+            types.Content(role="model", parts=[types.Part.from_text(text=response.text)]),
+        ],
+    )
+
     return response.text, chat
 
 def process_youtube_project(youtube_url):
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    
-    # 1. Download
+
     video_id = str(uuid.uuid4())[:8]
+    project_dir = os.path.join(OUTPUT_DIR, f"project_{video_id}")
+    os.makedirs(project_dir, exist_ok=True)
+
     local_video_path = f"temp_video_{video_id}.mp4"
-    download_video(youtube_url, local_video_path)
-    
-    # 2. Upload
-    gcs_blob_name = f"videos/{local_video_path}"
-    gcs_uri = upload_to_gcs(local_video_path, gcs_blob_name)
-    
-    # 3. Analyze
-    result_text, chat = analyze_video_with_gemini(gcs_uri)
-    
-    # Clean up local video
-    if os.path.exists(local_video_path):
-        os.remove(local_video_path)
-        
-    # 4. Parse and Save
+
+    # Deterministic blob name keyed on the URL: re-runs of the same video hit the
+    # same blob and skip re-upload (assuming the previous run kept it alive, which
+    # happens when a previous run failed before the success cleanup).
+    url_hash = hashlib.sha256(youtube_url.encode()).hexdigest()[:16]
+    gcs_blob_name = f"videos/{url_hash}.mp4"
+
+    succeeded = False
     try:
-        # Strip potential markdown formatting if Gemini included it
-        clean_text = result_text.strip()
-        if clean_text.startswith("```json"):
-            clean_text = clean_text[7:-3]
-        elif clean_text.startswith("```"):
-            clean_text = clean_text[3:-3]
-            
-        data = json.loads(clean_text.strip())
-        
-        project_dir = os.path.join(OUTPUT_DIR, f"project_{video_id}")
-        os.makedirs(project_dir, exist_ok=True)
-        
-        # Write Overview/BOM/Instructions
+        # 1. Download
+        download_video(youtube_url, local_video_path)
+
+        # 2. Upload (idempotent)
+        gcs_uri = upload_to_gcs(local_video_path, gcs_blob_name)
+
+        # 3. Analyze
+        result_text, chat = analyze_video_with_gemini(gcs_uri)
+
+        # 4. Persist raw response BEFORE parsing -- a JSON parse failure here
+        # would otherwise force re-running the whole upload+analyze chain just
+        # to retry parsing. With the raw bytes on disk you can re-scaffold for free.
+        raw_path = os.path.join(project_dir, "_raw_response.json")
+        with open(raw_path, "w", encoding="utf-8") as f:
+            f.write(result_text)
+        print(f"Saved raw Gemini response to {raw_path}")
+
+        # 5. Parse
+        try:
+            # Belt-and-suspenders fence stripping in case response_mime_type=json misbehaves.
+            clean_text = result_text.strip()
+            if clean_text.startswith("```json"):
+                clean_text = clean_text[7:-3]
+            elif clean_text.startswith("```"):
+                clean_text = clean_text[3:-3]
+            data = json.loads(clean_text.strip())
+        except json.JSONDecodeError as e:
+            print(f"Failed to parse Gemini response as JSON: {e}")
+            print(f"Raw response preserved at {raw_path}. Inspect, fix, then re-run.")
+            return  # succeeded stays False -> finally keeps the GCS blob for cheap retry
+
+        # 6. Scaffold
         with open(os.path.join(project_dir, "README.md"), "w", encoding="utf-8") as f:
             f.write(f"# Project Overview\n\n")
             f.write(f"**Type:** {data.get('project_type')}\n\n")
             f.write(f"**Summary:** {data.get('summary')}\n\n")
-            
+
             f.write("## Bill of Materials\n")
             for item in data.get('bill_of_materials', []):
                 f.write(f"- {item.get('quantity', '1')}x {item.get('item')} ({item.get('notes', '')})\n")
-                
+
             f.write("\n## Instructions\n")
             for i, step in enumerate(data.get('instructions', [])):
                 f.write(f"{i+1}. {step}\n")
-                
-        # Write Code Files
+
         for file_obj in data.get('files', []):
             filename = file_obj.get('filename')
             content = file_obj.get('content')
             if filename and content:
-                # Ensure nested directories for files exist
                 file_path = os.path.join(project_dir, filename)
                 os.makedirs(os.path.dirname(file_path), exist_ok=True)
                 with open(file_path, "w", encoding="utf-8") as f:
                     f.write(content)
-                    
-        # Write Diagrams if any
+
         if data.get('diagrams'):
             with open(os.path.join(project_dir, "architecture.md"), "w", encoding="utf-8") as f:
                 f.write("# Architecture & Diagrams\n\n")
                 for diag in data['diagrams']:
                     f.write(f"## {diag.get('title')}\n\n```mermaid\n{diag.get('mermaid')}\n```\n\n")
-                    
-        # Auto-generate requirements.txt from extracted code
+
+        # 7. Auto-generate uv project / requirements.txt from extracted imports
         extract_requirements(project_dir)
-                    
+
+        # 8. Smoke-lint to catch undefined names and similar OCR-style bugs that
+        # AI-transcribed-from-video code is prone to.
+        lint_project(project_dir)
+
         print(f"\nSUCCESS! Project files created in: {os.path.abspath(project_dir)}")
         print(f"Found {len(data.get('files', []))} code files and a BOM with {len(data.get('bill_of_materials', []))} items.")
-        
-        # --- Interactive Chat Loop ---
+
+        # 9. Interactive Chat Loop
         print("\n" + "="*60)
         print("INTERACTIVE MODE: The video is still loaded in memory.")
         print("You can now ask follow-up questions, request specific timestamps,")
         print("or ask for more diagrams based on the video.")
         print("Type 'quit' or 'exit' to end the session.")
         print("="*60 + "\n")
-        
+
         while True:
             user_q = input("\nAsk a question about the video: ")
             if user_q.lower() in ['quit', 'exit']:
                 break
-            
+
             if not user_q.strip():
                 continue
-                
+
             print("Thinking...")
             try:
                 follow_up_response = chat.send_message(user_q)
                 print("\n" + "-"*50)
                 print(follow_up_response.text)
                 print("-"*50 + "\n")
-                
-                # Print cost for follow up
+
                 usage = follow_up_response.usage_metadata
                 if usage:
                     input_cost = (getattr(usage, "prompt_token_count", 0) / 1_000_000) * 1.25
@@ -320,22 +380,30 @@ def process_youtube_project(youtube_url):
                     print(f"[Cost for this question: ${input_cost + output_cost:.4f}]")
             except Exception as e:
                 print(f"Error during chat: {e}")
-                
-        # 5. Clean up Cloud Storage Video
-        print(f"\nCleaning up cloud storage... deleting gs://{BUCKET_NAME}/{gcs_blob_name}")
-        try:
-            storage_client = storage.Client(project=PROJECT_ID)
-            bucket = storage_client.bucket(BUCKET_NAME)
-            blob = bucket.blob(gcs_blob_name)
-            blob.delete()
-            print("Cleanup complete. Goodbye!")
-        except Exception as e:
-            print(f"Failed to delete cloud video: {e}")
-        
-    except json.JSONDecodeError as e:
-        print("Failed to parse Gemini response as JSON. Error:", e)
-        print("Raw output:")
-        print(result_text)
+
+        succeeded = True
+    finally:
+        # Always remove the local temp video, even on failure.
+        if os.path.exists(local_video_path):
+            try:
+                os.remove(local_video_path)
+            except OSError as e:
+                print(f"Could not remove local temp video: {e}")
+
+        # GCS lifecycle: delete on full success so storage doesn't accumulate;
+        # keep on failure so the next run with the same URL skips the re-upload.
+        if succeeded:
+            print(f"\nCleaning up cloud storage... deleting gs://{BUCKET_NAME}/{gcs_blob_name}")
+            try:
+                storage_client = storage.Client(project=PROJECT_ID)
+                bucket = storage_client.bucket(BUCKET_NAME)
+                blob = bucket.blob(gcs_blob_name)
+                blob.delete()
+                print("Cleanup complete. Goodbye!")
+            except Exception as e:
+                print(f"Failed to delete cloud video: {e}")
+        else:
+            print(f"\nKept gs://{BUCKET_NAME}/{gcs_blob_name} for retry; the next run with this URL will skip the upload.")
         
 if __name__ == "__main__":
     url = input("Enter YouTube URL: ")
