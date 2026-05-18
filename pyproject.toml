@@ -10,3 +10,8 @@ dependencies = [
     "google-genai>=2.4.0",
     "yt-dlp>=2026.3.17",
 ]
+
+[tool.uv.workspace]
+members = [
+    "output/project_a5aa36c3",
+]

@@ -2,6 +2,8 @@ import os
 import json
 import uuid
 import subprocess
+import ast
+import sys
 from google.cloud import storage
 from google import genai
 from google.genai import types
@@ -11,6 +13,95 @@ PROJECT_ID = "ornate-casing-496701-n0"
 LOCATION = "us-central1"
 BUCKET_NAME = "antigravity-yt-videos-ornate-casing"
 OUTPUT_DIR = "./output"
+
+# Common pip package name overrides (import name -> pip name)
+_PIP_NAME_MAP = {
+    "cv2": "opencv-python",
+    "sklearn": "scikit-learn",
+    "skimage": "scikit-image",
+    "PIL": "Pillow",
+    "bs4": "beautifulsoup4",
+    "yaml": "pyyaml",
+    "serial": "pyserial",
+    "usb": "pyusb",
+    "gi": "PyGObject",
+    "wx": "wxPython",
+    "attr": "attrs",
+    "dotenv": "python-dotenv",
+}
+
+def _get_stdlib_modules():
+    """Return a set of standard library module names."""
+    stdlib = set(sys.stdlib_module_names) if hasattr(sys, 'stdlib_module_names') else set()
+    # Add some common ones that might be missing
+    stdlib.update({"os", "sys", "json", "re", "math", "collections", "itertools",
+                   "functools", "pathlib", "typing", "datetime", "time", "random",
+                   "hashlib", "struct", "io", "csv", "argparse", "logging",
+                   "unittest", "subprocess", "threading", "multiprocessing",
+                   "socket", "http", "urllib", "email", "html", "xml", "sqlite3",
+                   "copy", "glob", "shutil", "tempfile", "string", "textwrap",
+                   "abc", "contextlib", "dataclasses", "enum", "warnings",
+                   "traceback", "inspect", "pdb", "profile", "timeit",
+                   "array", "queue", "heapq", "bisect", "statistics",
+                   "secrets", "uuid", "base64", "binascii", "codecs",
+                   "configparser", "ast", "dis", "pickle", "shelve",
+                   "marshal", "dbm", "gzip", "bz2", "lzma", "zipfile",
+                   "tarfile", "pprint", "platform", "signal", "ctypes",
+                   "concurrent", "asyncio", "selectors", "mmap",
+                   "operator", "decimal", "fractions", "cmath",
+                   "tkinter", "turtle", "webbrowser"})
+    return stdlib
+
+def extract_requirements(project_dir):
+    """Scan Python files in project_dir for imports and set up a uv project."""
+    stdlib = _get_stdlib_modules()
+    third_party = set()
+
+    for root, _dirs, files in os.walk(project_dir):
+        for fname in files:
+            if not fname.endswith(".py"):
+                continue
+            fpath = os.path.join(root, fname)
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    source = f.read()
+                tree = ast.parse(source)
+            except (SyntaxError, UnicodeDecodeError):
+                continue
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        if top not in stdlib:
+                            third_party.add(top)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module:
+                        top = node.module.split(".")[0]
+                        if top not in stdlib:
+                            third_party.add(top)
+
+    if not third_party:
+        return
+
+    # Map import names to pip package names
+    pip_packages = sorted({_PIP_NAME_MAP.get(m, m) for m in third_party})
+
+    # Initialize a uv project in the output directory
+    print(f"Setting up uv project with {len(pip_packages)} dependencies: {', '.join(pip_packages)}")
+    try:
+        subprocess.run(["uv", "init", "--no-readme"], cwd=project_dir, check=True,
+                        capture_output=True, text=True)
+        subprocess.run(["uv", "add"] + pip_packages, cwd=project_dir, check=True,
+                        capture_output=True, text=True)
+        print(f"uv project ready! Run scripts with: cd {project_dir} && uv run <script.py>")
+    except subprocess.CalledProcessError as e:
+        print(f"Warning: uv setup failed ({e}). Falling back to requirements.txt.")
+        req_path = os.path.join(project_dir, "requirements.txt")
+        with open(req_path, "w", encoding="utf-8") as f:
+            for pkg in pip_packages:
+                f.write(f"{pkg}\n")
+        print(f"Generated requirements.txt with {len(pip_packages)} packages.")
 
 def download_video(youtube_url, output_filename="video.mp4"):
     print(f"Downloading video from {youtube_url}...")
@@ -175,6 +266,9 @@ def process_youtube_project(youtube_url):
                 f.write("# Architecture & Diagrams\n\n")
                 for diag in data['diagrams']:
                     f.write(f"## {diag.get('title')}\n\n```mermaid\n{diag.get('mermaid')}\n```\n\n")
+                    
+        # Auto-generate requirements.txt from extracted code
+        extract_requirements(project_dir)
                     
         print(f"\nSUCCESS! Project files created in: {os.path.abspath(project_dir)}")
         print(f"Found {len(data.get('files', []))} code files and a BOM with {len(data.get('bill_of_materials', []))} items.")
